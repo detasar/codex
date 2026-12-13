@@ -432,6 +432,56 @@ async fn compressed_search_stops_between_lines_when_cancelled() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn worker_compresses_distant_repeated_images_losslessly() -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+
+    let home = TempDir::new()?;
+    let uuid = Uuid::from_u128(27);
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
+    write_rollout(&path, thread_id, "hello")?;
+
+    // Keep successive copies of the same inline image beyond the default level-3 window.
+    let mut image = String::new();
+    for i in 0..32_768 {
+        write!(image, "{i:08x}")?;
+    }
+    let checkpoint = serde_json::json!({
+        "timestamp": "2025-01-03T12:00:02Z",
+        "type": "compacted",
+        "payload": {"message": "", "replacement_history": [{
+            "type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{image}")},
+                {"type": "input_text", "text": "x".repeat(3 * 1024 * 1024)}
+            ]
+        }]}
+    });
+    let mut original = fs::read_to_string(&path)?;
+    for _ in 0..3 {
+        writeln!(original, "{checkpoint}")?;
+    }
+    fs::write(&path, &original)?;
+    set_old_mtime(&path)?;
+    let default_size = zstd::stream::encode_all(original.as_bytes(), 3)?.len() as u64;
+
+    worker::run(home.path().to_path_buf(), Startup).await?;
+
+    let compressed_size = fs::metadata(compressed_rollout_path(&path))?.len();
+    assert!(
+        compressed_size < default_size / 2,
+        "{compressed_size} vs {default_size}"
+    );
+    let (items, loaded_thread_id, parse_errors) =
+        RolloutRecorder::load_rollout_items(&path).await?;
+    assert_eq!(loaded_thread_id, Some(thread_id));
+    assert_eq!(parse_errors, 0);
+    assert_eq!(items.len(), 5);
+    materialize_rollout_for_append_blocking(&path)?;
+    assert!(fs::read(&path)? == original.as_bytes());
+    Ok(())
+}
+
+#[tokio::test]
 async fn worker_compresses_old_active_and_archived_rollouts() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let active_uuid = Uuid::from_u128(3);
