@@ -370,6 +370,8 @@ mod worker {
     const LOCKED_TEMP_PREFIX: &str = "rollout-compress-locked-";
     const TEMP_SUFFIX: &str = ".tmp";
     const COMPRESSION_LEVEL: i32 = 3;
+    const LONG_DISTANCE_MIN_BYTES: u64 = 8 * 1024 * 1024;
+    const LONG_DISTANCE_WINDOW_LOG: u32 = 26; // 64 MiB
     const MIN_ROLLOUT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const RUN_MARKER_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
     const TEMP_FILE_STALE_AFTER: Duration = RUN_MARKER_STALE_AFTER;
@@ -1025,9 +1027,16 @@ mod worker {
     }
 
     fn encode_zstd_to_writer(mut input: &File, output: impl Write) -> io::Result<()> {
+        let source_len = input.metadata()?.len();
         let mut encoder = zstd::stream::write::Encoder::new(output, COMPRESSION_LEVEL)?;
         // Preserve fast byte-bound checks for paginated history without decoding the whole file.
-        encoder.set_pledged_src_size(Some(input.metadata()?.len()))?;
+        encoder.set_pledged_src_size(Some(source_len))?;
+        // Compaction checkpoints can repeat inline images many MiB apart. Bound decoder
+        // memory and leave small rollouts on the default compression path.
+        if source_len >= LONG_DISTANCE_MIN_BYTES {
+            encoder.window_log(LONG_DISTANCE_WINDOW_LOG)?;
+            encoder.long_distance_matching(true)?;
+        }
         io::copy(&mut input, &mut encoder)?;
         encoder.finish()?;
         Ok(())
